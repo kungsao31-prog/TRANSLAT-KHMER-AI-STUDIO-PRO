@@ -159,10 +159,9 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
         # Fallback sequentially to protect the 512 MB Render instance.
         translated = [gemini_translate(value, source) for value in batch]
         return batch_index, translated
-    # Two network-bound batch requests overlap with bounded memory usage.
+    # Two small network-bound batches overlap; cap concurrency for Render Free RAM.
     results = [None] * len(batches)
-    # Avoid overlapping large Gemini request/response buffers.
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for batch_index, translated in pool.map(translate_batch, enumerate(batches)):
             results[batch_index] = translated
     return [value for batch in results for value in batch]
@@ -584,8 +583,9 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             if progress_callback:
                 progress_callback(9, "AI កំពុងវិភាគឈុតឆាក ទីតាំង និងតួអង្គក្នុងវីដេអូ")
             visual_context = gemini_analyze_video_frames(working_src, duration, work, progress_callback)
-        # 30-second chunks bound base64 and JSON request memory on small instances.
-        chunk_seconds = 30
+        # Adapt chunk size to the actual video length: short clips need fewer API round trips,
+        # while long clips stay in smaller pieces to bound memory and request size.
+        chunk_seconds = 60 if duration <= 90 else (45 if duration <= 600 else 30)
         segments = []
         language = str(payload.source_language or "auto")
         manual_transcript = str(payload.transcript or "").strip()
@@ -665,8 +665,10 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             return i, raw, chosen
         if progress_callback:
             progress_callback(68, "កំពុងបង្កើតសំឡេងនិយាយខ្មែរ")
-        # Generate one voice clip at a time to avoid simultaneous TTS memory spikes.
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        # Edge TTS is network-bound. Two concurrent requests speed up long videos
+        # while keeping memory use controlled on the Render Free instance.
+        tts_workers = max(1, min(2, len(translated)))
+        with ThreadPoolExecutor(max_workers=tts_workers) as pool:
             voice_files = list(pool.map(make_voice_clip, enumerate(translated)))
         if progress_callback:
             progress_callback(84, "សំឡេងខ្មែររួចរាល់ កំពុងបញ្ចូលក្នុងវីដេអូ")
@@ -674,9 +676,19 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             used_voice = "Google Translate TTS (km)"
         else:
             used_voice = voice_files[0][2] if voice_files else voice_name
+        timeline_cursor = 0.0
         for i, raw, _voice in voice_files:
+            segment_start = max(timeline_cursor, float(segments[i]["start"]))
             next_start = segments[i + 1]["start"] if i + 1 < len(segments) else duration
-            slot = max(0.25, next_start - segments[i]["start"])
+            slot = max(0.25, min(duration - segment_start, float(next_start) - segment_start))
+            # Preserve pauses from the original video instead of concatenating
+            # every translated sentence back-to-back.
+            gap = segment_start - timeline_cursor
+            if gap > 0.05:
+                gap_file = work / ("gap_" + str(i) + ".mp3")
+                run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                         "-t", str(gap), "-c:a", "libmp3lame", "-b:a", "48k", str(gap_file)])
+                playlist.append(gap_file)
             raw_duration = media_duration(raw)
             tempo = max(1.0, min(1.6, raw_duration / slot))
             slot_file = work / ("slot_" + str(i) + ".mp3")
@@ -684,7 +696,16 @@ def process_video(payload: ProcessRequest, progress_callback=None):
                      "atempo=" + str(tempo) + ",apad,atrim=duration=" + str(slot),
                      "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "48k", str(slot_file)])
             playlist.append(slot_file)
+            timeline_cursor = segment_start + slot
             raw.unlink(missing_ok=True)
+        # Pad the dubbed track to the full source-video duration so the export
+        # does not end early when the last spoken line finishes before the video.
+        remaining = max(0.0, duration - timeline_cursor)
+        if remaining > 0.05:
+            tail = work / "tail_silence.mp3"
+            run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                     "-t", str(remaining), "-c:a", "libmp3lame", "-b:a", "48k", str(tail)])
+            playlist.append(tail)
         concat = work / "audio_list.txt"
         with concat.open("w", encoding="utf-8") as cf:
             for item in playlist:
