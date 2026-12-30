@@ -266,7 +266,7 @@ class ProcessRequest(BaseModel):
     blur_h: float | None = None
     remove_original_text: bool = False
 
-def run_cmd(args):
+def run_cmd(args, capture_stdout=False):
     # Keep every FFmpeg subprocess within the Render Free memory budget.
     # Limit filter and codec threads for audio extraction, TTS conversion and export.
     command = list(args)
@@ -281,7 +281,8 @@ def run_cmd(args):
             command.insert(max(1, len(command) - 1), "1")
     env = os.environ.copy()
     env.update({"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
-    p = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env)
+    p = subprocess.run(command, stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, text=True, env=env)
     if p.returncode:
         raise RuntimeError((p.stderr or "Processing command failed")[-2500:])
     return p.stdout
@@ -399,8 +400,8 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
 
 
 def media_duration(path: Path) -> float:
-    value = run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                     "-of", "default=noprint_wrappers=1:nokey=1", str(path)]).strip()
+    value = (run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                      "-of", "default=noprint_wrappers=1:nokey=1", str(path)], capture_stdout=True) or "").strip()
     return float(value)
 
 
