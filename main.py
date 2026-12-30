@@ -179,7 +179,7 @@ async def api_status():
 async def ai_status():
     return {"provider": "Google Gemini", "configured": bool(gemini_keys()),
             "available_key_slots": len(gemini_keys()),
-            "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()}
+            "model": env_text("GEMINI_MODEL", "gemini-3.5-flash-lite") }
 
 @app.get("/api/ffmpeg")
 async def ffmpeg_status():
@@ -354,6 +354,25 @@ def srt_time(seconds):
     m, ms = divmod(ms, 60000)
     s, ms = divmod(ms, 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+def parse_gemini_json(raw):
+    """Parse Gemini JSON safely, repairing malformed backslash escapes in text."""
+    import re
+    value = str(raw or "").strip()
+    value = re.sub(r"^\`\`\`(?:json)?\\s*", "", value, flags=re.I)
+    value = re.sub(r"\\s*\`\`\`$", "", value)
+    start = value.find("{")
+    end = value.rfind("}")
+    if start >= 0 and end > start:
+        value = value[start:end + 1]
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        # Preserve literal backslashes while escaping invalid JSON unicode escapes.
+        value = re.sub(r"\\\\u(?![0-9a-fA-F]{4})", r"\\\\\\\\u", value)
+        value = re.sub(r"\\\\(?![\\"\\\\/bfnrtu])", r"\\\\\\\\", value)
+        return json.loads(value)
+
 
 def gemini_transcribe_audio(audio_path: Path, source="auto"):
     audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
