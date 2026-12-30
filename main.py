@@ -93,9 +93,11 @@ def gemini_translate(text, source="auto"):
                     continue
                 r.raise_for_status()
                 candidates = r.json().get("candidates", [])
-                answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
-                if answer.strip():
-                    return unicodedata.normalize("NFC", answer.strip())
+                parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+                answer = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+                answer = str(answer or "").strip()
+                if answer:
+                    return unicodedata.normalize("NFC", answer)
                 last = "Gemini returned empty text"
             except requests.RequestException as e:
                 last = str(e)
@@ -146,7 +148,8 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
                         continue
                     response.raise_for_status()
                     candidates = response.json().get("candidates", [])
-                    raw = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
+                    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+                    raw = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
                     data = parse_gemini_json(raw)
                     rows = data.get("translations", [])
                     mapped = {int(row["id"]): unicodedata.normalize("NFC", str(row["text"]).strip()) for row in rows
@@ -409,7 +412,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
                 response.raise_for_status()
                 candidates = response.json().get("candidates", [])
                 raw = "".join(x.get("text", "") for x in candidates[0].get("content", {}).get("parts", []))
-                data = json.loads(raw.strip())
+                data = parse_gemini_json(raw)
                 rows = data.get("segments", [])
                 result = []
                 for row in rows:
