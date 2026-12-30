@@ -47,9 +47,15 @@ async def home():
 async def health():
     return {"success": True, "status": "healthy"}
 
+def env_text(name, default=""):
+    """Read an environment value defensively; never call strip() on None."""
+    value = os.getenv(name)
+    return str(default if value is None else value).strip()
+
+
 def gemini_keys():
     names = ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(1, 7)]
-    return [os.getenv(n, "").strip() for n in names if os.getenv(n, "").strip()]
+    return [value for n in names if (value := env_text(n))]
 
 def gemini_translate(text, source="auto"):
     keys = gemini_keys()
@@ -58,7 +64,7 @@ def gemini_translate(text, source="auto"):
 
     # Gemini 2.5 Flash is no longer a safe default for new projects.
     # Try the configured model first, then the current cost-efficient model.
-    configured_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    configured_model = env_text("GEMINI_MODEL", "gemini-3.5-flash-lite")
     # Prefer the current low-cost/free-tier model even if Render still has an old model set.
     models = list(dict.fromkeys(["gemini-3.5-flash-lite", configured_model]))
     text = unicodedata.normalize("NFC", str(text or ""))
@@ -361,7 +367,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
         "do not create a new speaker for the same voice. Note emotion briefly. "
         "Do not summarize or translate. Source language: " + source
     )
-    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
+    models = list(dict.fromkeys([env_text("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash"),
                                  "gemini-3.5-flash-lite"]))
     last = "Gemini transcription failed"
     for model in models:
@@ -507,7 +513,7 @@ def gemini_analyze_video_frames(video_path: Path, duration: float, work: Path, p
         parts.append({"text": "Frame at " + str(round(timestamp, 1)) + " seconds"})
         parts.append({"inlineData": {"mimeType": "image/jpeg",
                                     "data": base64.b64encode(frame_path.read_bytes()).decode("ascii")}})
-    for model in list(dict.fromkeys([os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip(),
+    for model in list(dict.fromkeys([env_text("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite"),
                                      "gemini-3.5-flash-lite"])):
         for key in gemini_keys():
             try:
@@ -530,6 +536,13 @@ def gemini_analyze_video_frames(video_path: Path, duration: float, work: Path, p
 
 
 def process_video(payload: ProcessRequest, progress_callback=None):
+    # Browser clients may submit explicit JSON nulls for optional text fields.
+    # Normalize them before any translation/TTS code can pass them to libraries.
+    payload.source_language = str(payload.source_language or "auto").strip() or "auto"
+    payload.voice = str(payload.voice or "male").strip().lower() or "male"
+    payload.title = str(payload.title or "").strip()
+    payload.ticker = str(payload.ticker or "").strip()
+    payload.transcript = str(payload.transcript or "").strip()
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("FFmpeg/FFprobe មិនទាន់ដំឡើងនៅ Server")
     source = Path(payload.filename).name
@@ -567,7 +580,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # Vision analysis is optional: disabling it by default reduces extra
         # Gemini requests, temporary JPEGs, and memory pressure on small instances.
         visual_context = ""
-        if os.getenv("ENABLE_SCENE_ANALYSIS", "false").strip().lower() in ("1", "true", "yes", "on"):
+        if env_text("ENABLE_SCENE_ANALYSIS", "false").lower() in ("1", "true", "yes", "on"):
             if progress_callback:
                 progress_callback(9, "AI កំពុងវិភាគឈុតឆាក ទីតាំង និងតួអង្គក្នុងវីដេអូ")
             visual_context = gemini_analyze_video_frames(working_src, duration, work, progress_callback)
@@ -631,7 +644,9 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         def make_voice_clip(item):
             i, text = item
             raw = work / ("raw_" + str(i) + ".mp3")
-            clean = " ".join(text.split())
+            clean = " ".join(str(text or "").split()).strip()
+            if not clean:
+                raise RuntimeError("អត្ថបទបកប្រែទទេ មិនអាចបង្កើតសំឡេងបាន")
             chosen = None
             for voice in unique_voices:
                 try:
@@ -768,8 +783,12 @@ def _job_worker():
         try:
             _run_job(job_id, payload)
         except Exception as exc:
+            import traceback
+            trace = traceback.format_exc()
+            print("VIDEO_WORKER_FAILED", job_id, trace, flush=True)
             _save_job(job_id, {"status": "failed", "progress": 0,
-                               "message": str(exc), "payload": payload.dict()})
+                               "message": str(exc), "debug_traceback": trace[-12000:],
+                               "payload": payload.dict()})
         finally:
             with WORKER_LOCK:
                 QUEUED_JOB_IDS.discard(job_id)
