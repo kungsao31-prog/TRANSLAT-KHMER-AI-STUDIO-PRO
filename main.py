@@ -114,7 +114,7 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
     # Keep prompt/response buffers small on 512 MB instances.
     batch_size = max(5, min(12, int(os.getenv("TRANSLATION_BATCH_SIZE", "12"))))
     batches = [texts[i:i + batch_size] for i in range(0, len(texts), batch_size)]
-    models = list(dict.fromkeys([os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
+    models = list(dict.fromkeys([env_text("GEMINI_MODEL", "gemini-3.5-flash-lite"),
                                  "gemini-3.5-flash-lite"]))
     def translate_batch(item):
         batch_index, batch = item
