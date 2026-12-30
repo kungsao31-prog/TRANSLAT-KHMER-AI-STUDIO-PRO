@@ -112,7 +112,7 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
         raise RuntimeError("មិនទាន់កំណត់ GEMINI_API_KEY នៅ Render Environment ទេ")
     # Larger batches reduce Gemini API round trips while preserving bounded payload size.
     # Keep prompt/response buffers small on 512 MB instances.
-    batch_size = max(5, min(12, int(os.getenv("TRANSLATION_BATCH_SIZE", "12"))))
+    batch_size = max(8, min(20, int(env_text("TRANSLATION_BATCH_SIZE", "20"))))
     batches = [texts[i:i + batch_size] for i in range(0, len(texts), batch_size)]
     models = list(dict.fromkeys([env_text("GEMINI_MODEL", "gemini-3.5-flash-lite"),
                                  "gemini-3.5-flash-lite"]))
@@ -147,7 +147,7 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
                     response.raise_for_status()
                     candidates = response.json().get("candidates", [])
                     raw = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
-                    data = json.loads(raw.strip())
+                    data = parse_gemini_json(raw)
                     rows = data.get("translations", [])
                     mapped = {int(row["id"]): unicodedata.normalize("NFC", str(row["text"]).strip()) for row in rows
                               if isinstance(row, dict) and "id" in row and row.get("text")}
@@ -156,12 +156,15 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
                     last_error = "Gemini returned incomplete batch"
                 except Exception as exc:
                     last_error = str(exc)
-        # Fallback sequentially to protect the 512 MB Render instance.
-        translated = [gemini_translate(value, source) for value in batch]
+        # If structured batch output fails, translate individual lines concurrently.
+        # Keep the fallback bounded so Render Free does not exhaust its memory.
+        with ThreadPoolExecutor(max_workers=min(4, len(batch))) as fallback_pool:
+            translated = list(fallback_pool.map(lambda value: gemini_translate(value, source), batch))
         return batch_index, translated
-    # Two small network-bound batches overlap; cap concurrency for Render Free RAM.
+    # Three network-bound batches overlap; response payloads remain small and bounded.
     results = [None] * len(batches)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    workers = max(1, min(3, len(batches), int(env_text("TRANSLATION_WORKERS", "3"))))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for batch_index, translated in pool.map(translate_batch, enumerate(batches)):
             results[batch_index] = translated
     return [value for batch in results for value in batch]
@@ -684,9 +687,8 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             return i, raw, chosen
         if progress_callback:
             progress_callback(68, "កំពុងបង្កើតសំឡេងនិយាយខ្មែរ")
-        # Edge TTS is network-bound. Two concurrent requests speed up long videos
-        # while keeping memory use controlled on the Render Free instance.
-        tts_workers = max(1, min(2, len(translated)))
+        # Edge TTS is network-bound; use up to three concurrent requests, bounded for Render Free.
+        tts_workers = max(1, min(3, len(translated), int(env_text("TTS_WORKERS", "3"))))
         with ThreadPoolExecutor(max_workers=tts_workers) as pool:
             voice_files = list(pool.map(make_voice_clip, enumerate(translated)))
         if progress_callback:
