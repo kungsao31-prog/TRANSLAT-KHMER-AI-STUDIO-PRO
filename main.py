@@ -721,7 +721,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
              "-show_entries", "stream=index", "-of", "csv=p=0", str(src)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
-        if audio_probe.returncode == 0 and audio_probe.stdout.strip():
+        if audio_probe.returncode == 0 and (audio_probe.stdout or "").strip():
             # Keep original ambience/music even when OCR created a video-only
             # intermediate. The third input supplies the original audio track.
             run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1",
@@ -859,8 +859,11 @@ def _run_job(job_id, payload):
         _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់",
                            "result": result, "payload": payload_data})
     except Exception as exc:
+        import traceback
+        trace = traceback.format_exc()
+        print("VIDEO_JOB_FAILED", job_id, trace, flush=True)
         _save_job(job_id, {"status": "failed", "progress": 0, "message": str(exc),
-                           "payload": payload_data})
+                           "debug_traceback": trace[-12000:], "payload": payload_data})
 
 @app.post("/api/process")
 def process_endpoint(payload: ProcessRequest):
